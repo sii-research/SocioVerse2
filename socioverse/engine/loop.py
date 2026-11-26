@@ -124,6 +124,16 @@ class LongitudinalSimulator(Simulator):
         self.store.record(panel0)
         self._emit_panel(panel0, 0)
 
+        # ---- let the decision model bind its per-batch LLM cache to this run ----
+        # resume = warm start from THIS run's own panel_live.jsonl (the sv-run resume recipe): finished
+        # batches of the interrupted step are re-served. A cold run or a branch replay starts empty.
+        bind = getattr(self.decision, "bind_run", None)
+        if callable(bind):
+            db_path = getattr(self.store, "db_path", None)
+            src = str(getattr(self.warm_start, "source_trajectory", "") or "")
+            bind(Path(db_path).parent if db_path else None,
+                 self.warm_start is not None and src.endswith("panel_live.jsonl"))
+
         # ---- branch: inherit steps 1..K from a parent version by replay (no LLM) ----
         start = 1
         if self.warm_start is not None:

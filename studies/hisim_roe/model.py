@@ -29,6 +29,7 @@ from pathlib import Path
 from statistics import mean, pvariance
 from typing import Any, Callable
 
+from socioverse.llm_batch import BatchedLLM, LLMBatchError
 from socioverse.abc import (
     DecisionModel,
     EnvironmentProvider,
@@ -539,32 +540,20 @@ def _load_dotenv(root: Path | None = None) -> None:
     load(root)
 
 
-class _OpenAILLM:
-    """Thin openai>=2 adapter (prod path). Reads SV_LLM_API_KEY/OPENAI_API_KEY + SV_LLM_BASE_URL
-    (default the official OpenAI API) + SV_LLM_MODEL, from env or the repo-root .env."""
+class _OpenAILLM(BatchedLLM):
+    """Per-agent chat call over the SV_LLM channel, built on the framework's BatchedLLM: transient
+    upstream errors are retried with backoff, a truncated reply is retried with a larger budget, and when
+    the engine binds the run directory every finished call is cached, so an interrupted run resumes
+    without paying for the same agents twice (see socioverse/llm_batch.py)."""
 
     def __init__(self, model: str | None = None, temperature: float = 1.0, max_tokens: int = 256):
         _load_dotenv()
-        self.model = model or os.environ.get("SV_LLM_MODEL", "gpt-4o-mini")
-        self.temperature, self.max_tokens = temperature, max_tokens
-        self._client = None
+        super().__init__(model=model or os.environ.get("SV_LLM_MODEL", "gpt-4o-mini"),
+                         temperature=temperature, max_tokens=max_tokens,
+                         base_url=os.environ.get("SV_LLM_BASE_URL", "https://api.openai.com/v1"))
 
-    def _ensure(self):
-        if self._client is None:
-            from openai import OpenAI
-
-            self._client = OpenAI(
-                api_key=os.environ.get("SV_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
-                base_url=os.environ.get("SV_LLM_BASE_URL", "https://api.openai.com/v1"),
-            )
-        return self._client
-
-    def __call__(self, prompt: str) -> str:
-        resp = self._ensure().chat.completions.create(
-            model=self.model, temperature=self.temperature, max_tokens=self.max_tokens,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return resp.choices[0].message.content or ""
+    def __call__(self, prompt: str, *, tag: str | None = None, cache_id: str | None = None) -> str:
+        return self.complete([{"role": "user", "content": prompt}], tag=tag, cache_id=cache_id)
 
 
 def _make_llm(kind: str, **kw) -> Callable[[str], str]:
@@ -608,8 +597,11 @@ class HybridTwitterDecision(DecisionModel):
         # --- mode == "llm": build prompt → call LLM → parse → att (mirror) ---
         prompt = build_core_prompt(ob, _memory_text(memory), target=self.target)
         try:
-            resp = self.llm(prompt)  # type: ignore[misc]
-        except Exception:
+            if isinstance(self.llm, BatchedLLM):        # per-step cache key → resumable
+                resp = self.llm(prompt, tag=f"t{ob.step}", cache_id=ob.agent_id)
+            else:                                       # an injected plain callable
+                resp = self.llm(prompt)  # type: ignore[misc]
+        except LLMBatchError:            # reply unusable → silence; API errors stop the run (resumable)
             resp = ""
         parsed = parse_twitter_action(resp)
         kind, payload = parsed["kind"], dict(parsed["payload"])

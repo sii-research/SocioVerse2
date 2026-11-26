@@ -33,7 +33,8 @@ Bind the study's bundles into a `SimulationConfig`, wire the providers + decisio
   in a **headless** (non-interactive) session nothing re-invokes you when a background task finishes, so a
   backgrounded run silently STALLS the whole automated flow — you would say "wait for it to finish, then I'll compare"
   and then never wake, and you must not read its output early and hallucinate completion. If a run is
-  genuinely expected to exceed ~10 min (very large scale / many steps), say so BEFORE running and
+  genuinely expected to exceed ~10 min (very large scale / many steps), measure first (see *Before a
+  large real-LLM run* below), say so BEFORE running and
   either cut the scale or tell the user plainly that the run will PAUSE the flow and they should send
   a message when they want you to fetch the results — never promise an automatic follow-up you cannot
   deliver.
@@ -132,6 +133,30 @@ assert hist.covers(study.metrics) == [], f"missing metrics: {hist.covers(study.m
 3. Persist the choice in `simulation.json` (decision_args' llm/model field per the study's decision
    layer) — a provider/model switch on an already-run study is NEW-VERSION-ONLY (see /sv-iterate).
 
+## Before a large real-LLM run — measure, then estimate (no guessing)
+A token estimate alone hides the two things that actually break big runs: upstream latency and reply
+length. Before asking for the spend go-ahead on anything beyond a small run (rule of thumb: more than
+~200 agent-decisions per step, or more than ~10 min expected), measure ONE real request per decision
+phase with the study's own `BatchedLLM` (cost: cents):
+```python
+dec = sim.decision                                   # built with the real-LLM decision_args
+p = dec.llm.probe(sample_items, tag="probe", instructions=..., output=..., validate=...)   # per phase
+# → {"ok", "error", "items", "latency_s", "tokens_per_item", "truncations", ...}
+per_step_s = sum(dec.llm.estimate_seconds(n_agents, p_phase["latency_s"]) for p_phase in probes)
+```
+(Per-agent `complete()` models: time one `complete()` call and use `ceil(n_agents / max_workers) × latency`.)
+- **Report the measurement, not a guess:** latency per request, tokens per agent, the estimated time per
+  step and for the whole run, and the cost from measured tokens × the model's price.
+- **Probe failed** (429 / timeout / still truncated) → report the error verbatim and do not start the
+  run; a probe that failed once will fail hundreds of times in the run.
+- **`tokens_per_item` from the probe** is what the decision's budget needs (+30%) — if it is far above
+  the configured value, fix the config before the run, not after a crash.
+- **Parallelism:** `max_workers` speeds a step up only up to the provider's concurrency / rate limit;
+  above it requests just queue (and come back as 429s that cost retries).
+- **Long steps are safe to interrupt:** with `BatchedLLM`, every finished batch is written to
+  `trajectory/llm_cache.jsonl` immediately, so a step that is cut off half-way loses no paid work (see
+  resuming below).
+
 ## Resuming an interrupted run (resume from a checkpoint)
 A run that dies mid-way — **LLM budget exhausted (the provider starts returning quota errors
 such as `insufficient_quota`), a crash, or a stop** — has NOT wasted the finished steps: every completed
@@ -145,10 +170,16 @@ of re-running from step 0:
    sim_cfg.warm_start = WarmStartSpec(source_version="interrupted",
        source_trajectory="studies/<id>/trajectory/panel_live.jsonl", resume_from=K)
    ```
-   (`_load_parent_panel` accepts a `panel_live.jsonl` path exactly for this case.)
-3. Same limits as any replay: from-scratch / Path-B with `interaction_rounds == 1`; multi-round
+   (`_load_parent_panel` accepts a `panel_live.jsonl` path exactly for this case; the engine reads it
+   before the new run resets the file.)
+3. **The interrupted step itself is not paid twice** when the decision uses `BatchedLLM`: resuming
+   from this run's `panel_live.jsonl` re-serves the already-finished agents of step `K+1` from
+   `trajectory/llm_cache.jsonl` and only requests the rest. Do NOT delete that file before resuming; a
+   cold run (no warm start) or a branch replay empties it automatically, so old answers never leak
+   into a fresh run.
+4. Same limits as any replay: from-scratch / Path-B with `interaction_rounds == 1`; multi-round
    studies must re-run from step 0 — say so honestly before spending.
-4. If the interruption was budget exhaustion, confirm the provider budget has room again BEFORE
+5. If the interruption was budget exhaustion, confirm the provider budget has room again BEFORE
    resuming.
 
 ## Pause & confirm — the spend gate (default: confirm before running)
@@ -157,6 +188,10 @@ This stage **spends LLM budget and writes the trajectory store**, so confirming 
 2. **Honor a standing authorization.** If the user already told you to run through the simulation (e.g. "do the whole pipeline including the run"), you may proceed without re-asking — but still echo the config + expected cost first so the spend is visible.
 3. **Be rollback-ready before spending.** If the user asks for changes — to `n_steps`, the LLM choice, or any earlier artifact — apply them and re-confirm the config; never run on a stale plan.
 4. **While running:** stream per-step metrics. **After running:** summarize the trajectory (did the metrics move?), post the run narrative (last section) and stop; don't auto-invoke `/sv-report` unless the user's flow asked for it.
+   For a real-LLM run also report **how the decisions were obtained**: `sim.decision.llm.summary()`
+   (requests, retries, truncations, failed items, cache hits) and how many actions per step have
+   `source == "fallback"`. More than a few percent fallback means this was not a clean LLM run —
+   say so plainly instead of presenting the metrics as LLM behavior.
 5. **After the run, changes go through `/sv-iterate` — never ad-hoc.** If the user's next request modifies this study (a new policy/broadcast, more steps, different parameters), invoke `/sv-iterate` (version gate + re-entry at the affected stage); do NOT edit artifacts and re-run from here. When an iteration extended the horizon or added a mid-trajectory intervention, restate the run cost before spending:
    - **branch (Path-B, `interaction_rounds==1`):** steps `0..fork_step-1` are **inherited from v<parent>** — replayed from its stored actions, reproduced exactly, **no LLM and not billed** — and only `fork_step..n_steps` spend budget;
    - **version (chicago, multi-round, a downgraded branch, or any global change such as seed / population / decision logic):** the **full horizon cold-runs from step 0**; under a real LLM the earlier steps won't exactly reproduce the parent (same seed included) and their cost is paid again.

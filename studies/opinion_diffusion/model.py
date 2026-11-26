@@ -36,6 +36,7 @@ from pathlib import Path
 from statistics import mean, pstdev
 from typing import Any, Callable
 
+from socioverse.llm_batch import BatchedLLM, LLMBatchError
 from socioverse.abc import (
     DecisionModel,
     EnvironmentProvider,
@@ -174,28 +175,20 @@ def _load_dotenv(root: Path | None = None) -> None:
     load(root)
 
 
-class _OpenAILLM:
-    """Thin OpenAI-compatible client over the SV_LLM channel (gpt-4o family), lazily connected."""
+class _OpenAILLM(BatchedLLM):
+    """Per-agent chat call over the SV_LLM channel, built on the framework's BatchedLLM: transient
+    upstream errors are retried with backoff, a truncated reply is retried with a larger budget, and when
+    the engine binds the run directory every finished call is cached, so an interrupted run resumes
+    without paying for the same agents twice (see socioverse/llm_batch.py)."""
 
     def __init__(self, model: str | None = None, temperature: float = 0.5, max_tokens: int = 120):
         _load_dotenv()
-        self.model = model or os.environ.get("SV_LLM_MODEL", "gpt-4o")
-        self.temperature, self.max_tokens = temperature, max_tokens
-        self._client = None
+        super().__init__(model=model or os.environ.get("SV_LLM_MODEL", "gpt-4o"),
+                         temperature=temperature, max_tokens=max_tokens,
+                         base_url=os.environ.get("SV_LLM_BASE_URL", "https://api.openai.com/v1"))
 
-    def _ensure(self):
-        if self._client is None:
-            from openai import OpenAI
-            self._client = OpenAI(
-                api_key=os.environ.get("SV_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
-                base_url=os.environ.get("SV_LLM_BASE_URL", "https://api.openai.com/v1"))
-        return self._client
-
-    def __call__(self, prompt: str) -> str:
-        resp = self._ensure().chat.completions.create(
-            model=self.model, temperature=self.temperature, max_tokens=self.max_tokens,
-            messages=[{"role": "user", "content": prompt}])
-        return resp.choices[0].message.content or ""
+    def __call__(self, prompt: str, *, tag: str | None = None, cache_id: str | None = None) -> str:
+        return self.complete([{"role": "user", "content": prompt}], tag=tag, cache_id=cache_id)
 
 
 def _make_llm(kind: str, **kw) -> Callable[[str], str] | None:
@@ -321,9 +314,12 @@ class BoundedConfidenceDecision(DecisionModel):
         if self.llm is None:
             return ob, ""
         try:
-            return ob, self.llm(build_opinion_prompt(ob, self.prompt_lang))
-        except Exception as exc:
-            _log.warning("LLM call failed for %s: %s", ob.agent_id, exc)
+            prompt = build_opinion_prompt(ob, self.prompt_lang)
+            if isinstance(self.llm, BatchedLLM):        # per-step cache key -> resumable
+                return ob, self.llm(prompt, tag=f"t{ob.step}", cache_id=ob.agent_id)
+            return ob, self.llm(prompt)                 # an injected plain callable
+        except LLMBatchError as exc:         # reply unusable -> this agent falls back; API errors stop the run
+            _log.warning("LLM reply unusable for %s: %s", ob.agent_id, exc)
             return ob, ""
 
     def decide_batch(self, obs: list[Observation], memories: dict[str, Any]) -> list[Action]:

@@ -31,3 +31,13 @@ class DecisionModel(ABC):
 
     def decide(self, ob: Observation, memory: Any) -> Action:
         return self.decide_batch([ob], {ob.agent_id: memory})[0]
+
+    def bind_run(self, run_dir: Any, resume: bool) -> None:
+        """Called once by the engine before step 1 with the run's trajectory dir (or None) and whether
+        this run RESUMES an interrupted one. Default: forward to members that expose ``bind_run``
+        (e.g. a ``socioverse.llm_batch.BatchedLLM`` held as ``self.llm``), so their per-batch cache is
+        emptied for a cold run and reused on resume. Override only if you keep such state elsewhere."""
+        for member in list(vars(self).values()):
+            bind = getattr(member, "bind_run", None)
+            if callable(bind) and not isinstance(member, type):
+                bind(run_dir, resume)
