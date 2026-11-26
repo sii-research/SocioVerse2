@@ -153,3 +153,21 @@ def test_load_parent_panel_accepts_panel_live_jsonl(tmp_path):
     by = LongitudinalSimulator._load_parent_panel(str(f), 2)
     assert set(by) == {1, 2}                      # step 0 (the initial state) and steps > upto are not replayed
     assert len(by[1]) == 2 and by[2][0]["action_payload"] == {"v": 2}
+
+
+def test_resume_from_own_panel_live_replays_the_interrupted_steps(tmp_path):
+    """Resume per sv-run: warm_start → this run's OWN trajectory/panel_live.jsonl. The t=0 write used to
+    truncate that file before it was read, so steps 1..K replayed with NO actions (silently wrong state)."""
+    _, env_b, pop_b, _ = make_opinion_bundles(n_agents=12, n_steps=6)
+    full_db = tmp_path / "full" / "study.duckdb"
+    build_simulator(env_bundle=env_b, pop_bundle=pop_b, sim_config=_cfg(6), store_path=full_db).run()
+
+    traj = tmp_path / "run" / "trajectory"
+    build_simulator(env_bundle=env_b, pop_bundle=pop_b, sim_config=_cfg(3),
+                    store_path=traj / "study.duckdb").run()            # stands in for a run cut after step 3
+    ws = WarmStartSpec(source_version="interrupted", source_trajectory=str(traj / "panel_live.jsonl"),
+                       resume_from=3)
+    build_simulator(env_bundle=env_b, pop_bundle=pop_b, sim_config=_cfg(6, warm_start=ws),
+                    store_path=traj / "study.duckdb").run()
+    assert _panel(traj / "study.duckdb") == _panel(full_db)              # identical to an uninterrupted run
+    assert _metrics(traj / "study.duckdb") == _metrics(full_db)

@@ -108,6 +108,14 @@ class LongitudinalSimulator(Simulator):
         agent_ids = [p.agent_id for p in personas]
         self.memories = {pid: AgentMemory(pid, self.memory_window) for pid in agent_ids}
 
+        # Read the warm-start source BEFORE the store and panel_live.jsonl are reset below: resuming an
+        # interrupted run points at THIS run's own trajectory/panel_live.jsonl, which the t=0
+        # write truncates — reading it afterwards replayed steps 1..K with no actions at all.
+        parent_by_step = None
+        if self.warm_start is not None and self.interaction_rounds == 1:
+            parent_by_step = self._load_parent_panel(self.warm_start.source_trajectory,
+                                                     self.warm_start.resume_from)
+
         self.store.open()
         rows: list[dict[str, Any]] = []
 
@@ -119,7 +127,7 @@ class LongitudinalSimulator(Simulator):
         # ---- branch: inherit steps 1..K from a parent version by replay (no LLM) ----
         start = 1
         if self.warm_start is not None:
-            start = self._replay_inherited(personas, agent_ids, rows) + 1
+            start = self._replay_inherited(personas, agent_ids, rows, parent_by_step) + 1
 
         # ---- longitudinal loop (real decisions from `start`) ----
         for t in range(start, self.n_steps + 1):
@@ -149,7 +157,8 @@ class LongitudinalSimulator(Simulator):
 
     # --- branch replay (re-derive the parent version's steps, no LLM) ---
     def _replay_inherited(self, personas: list[Persona], agent_ids: list[str],
-                          rows: list[dict[str, Any]]) -> int:
+                          rows: list[dict[str, Any]],
+                          parent_by_step: dict[int, list[dict[str, Any]]] | None = None) -> int:
         """Re-derive steps 1..K from the parent version's STORED actions (no decide_batch, no
         LLM). Because a Path-B ``env.apply(actions)`` is a pure function of the actions, replaying
         them (a) reproduces the parent trajectory exactly and (b) rehydrates env state to E_K so
@@ -161,7 +170,8 @@ class LongitudinalSimulator(Simulator):
                 f"branch replay supports interaction_rounds == 1 only (study has "
                 f"{self.interaction_rounds}); the parent panel keeps only the final round's "
                 "actions, so multi-round steps can't be replayed exactly — re-run from step 0.")
-        parent_by_step = self._load_parent_panel(ws.source_trajectory, ws.resume_from)
+        if parent_by_step is None:
+            parent_by_step = self._load_parent_panel(ws.source_trajectory, ws.resume_from)
         k = min(int(ws.resume_from), self.n_steps)
         for t in range(1, k + 1):
             fired = self.env.advance_to(t)                     # same events as parent (E unchanged ≤K)
