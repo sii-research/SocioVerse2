@@ -27,10 +27,13 @@ Design notes
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
+import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import webbrowser
@@ -164,6 +167,34 @@ def load_json(p: Path):
         return None
 
 
+def as_dict(v) -> dict:
+    """Artifacts are written by agents and by hand, so a field the schema says is an object can
+    arrive as a string, a list or a number. Readers go through this instead of ``x or {}``."""
+    return v if isinstance(v, dict) else {}
+
+
+def finite(v):
+    """NaN / ±Infinity → None, recursively. Python's json reads and writes them, but they are not
+    JSON: the browser's JSON.parse rejects the whole payload and the hosted proxy's strict
+    re-encode fails, so a single NaN in metrics_history.json or progress.jsonl used to blank
+    the study (2026-12-01)."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [finite(x) for x in v]
+    return v
+
+
+def dumps(obj) -> str:
+    """Strict JSON for every response: non-finite floats become null."""
+    try:
+        return json.dumps(obj, allow_nan=False)
+    except ValueError:
+        return json.dumps(finite(obj), allow_nan=False)
+
+
 def mtime(p: Path) -> float:
     try:
         return p.stat().st_mtime
@@ -172,7 +203,10 @@ def mtime(p: Path) -> float:
 
 
 def fmt_ts(t: float) -> str:
-    return datetime.fromtimestamp(t).strftime("%H:%M:%S") if t else ""
+    try:
+        return datetime.fromtimestamp(t).strftime("%H:%M:%S") if t else ""
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
 
 
 def is_study_dir(d: Path) -> bool:
@@ -304,21 +338,39 @@ def sim_summary(p: Path) -> dict | None:
             ("n_steps", "seed", "decision_ref", "collector_ref", "interaction_rounds")}
 
 
+def safe_section(fn, *args, **kw):
+    """One artifact card must not take the whole detail view down: an agent may write a
+    sidecar in a slightly different shape (2026-10-31: grounding facts with a plain-string
+    ``source`` made /api/study/<id> fail and the overview page hang). Log and drop the card."""
+    try:
+        return fn(*args, **kw)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[dashboard] {getattr(fn, '__name__', fn)} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return None
+
+
 def grounding_summary(p: Path) -> dict | None:
     """grounding/grounding.json → the study-level references card. Sidecar written by the
     sv-* skills via skills/sv_grounding.py; entry caps keep the detail payload bounded."""
     g = load_json(p)
     if not g:
         return None
-    facts = g.get("facts") or []
+    if not isinstance(g, dict):
+        return None
+    as_items = lambda xs, key: [x if isinstance(x, dict) else {key: str(x)} for x in (xs if isinstance(xs, list) else [])]
+    facts = as_items(g.get("facts"), "claim")
     counts = {"sourced": 0, "proxy": 0, "assumed": 0}
     for f in facts:
         if f.get("basis") in counts:
             counts[f["basis"]] += 1
-    counts["assumed"] += len(g.get("assumptions") or [])   # declared assumptions count too (previously only facts with basis=assumed were counted → it showed 0)
+    counts["assumed"] += len(as_items(g.get("assumptions"), "claim"))   # declared assumptions count too (previously only facts with basis=assumed were counted → it showed 0)
 
     def src(f):
         s = f.get("source") or {}
+        if isinstance(s, str):                 # free-text citation instead of a source object
+            s = {"url": s} if s.startswith(("http://", "https://")) else {"title": s}
+        if not isinstance(s, dict):
+            s = {}
         return {k: s.get(k) for k in ("title", "url", "via", "accessed", "local_path")}
 
     return {
@@ -332,10 +384,10 @@ def grounding_summary(p: Path) -> dict | None:
                   for f in facts[:40]],
         "implementation_refs": [{"title": (r.get("title") or "")[:160], "url": r.get("url"),
                                  "takeaway": (r.get("takeaway") or "")[:200] or None}
-                                for r in (g.get("implementation_refs") or [])[:12]],
+                                for r in as_items(g.get("implementation_refs"), "title")[:12]],
         "assumptions": [{"id": a.get("id"), "claim": (a.get("claim") or "")[:200],
                          "rationale": (a.get("rationale") or "")[:200] or None}
-                        for a in (g.get("assumptions") or [])[:20]],
+                        for a in as_items(g.get("assumptions"), "claim")[:20]],
     }
 
 
@@ -348,9 +400,9 @@ def read_narratives(narr_dir: Path) -> dict[str, dict]:
     if not narr_dir.is_dir():
         return out
     for f in narr_dir.glob("*.json"):
-        o = load_json(f)
-        if o and o.get("narrative"):
-            out[f.stem] = {"narrative": o.get("narrative"), "ts": o.get("ts") or mtime(f)}
+        o = as_dict(load_json(f))
+        if o.get("narrative"):
+            out[f.stem] = {"narrative": o.get("narrative"), "ts": as_epoch(o.get("ts")) or mtime(f)}
     return out
 
 
@@ -360,16 +412,22 @@ def read_progress(p: Path):
         return None, []
     rows, last = [], None
     try:
-        for line in p.read_text().splitlines():
-            if not line.strip():
-                continue
+        lines = p.read_text(errors="replace").splitlines()
+    except OSError:
+        return None, []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
             o = json.loads(line)
-            last = o
-            row = dict(o.get("metrics") or {})
-            row["step"] = o.get("step")
-            rows.append(row)
-    except Exception:
-        pass
+        except ValueError:
+            continue                      # a torn line (the run is still appending) or junk
+        if not isinstance(o, dict):
+            continue
+        last = o
+        row = dict(as_dict(o.get("metrics")))
+        row["step"] = o.get("step")
+        rows.append(row)
     summary = {"step": last.get("step"), "n_steps": last.get("n_steps"),
                "ts": last.get("ts")} if last else None
     return summary, rows
@@ -409,8 +467,51 @@ def fork_source(study: dict) -> str | None:
 
 
 # ── study versioning (versions.json: live dir = current version, versions/vN = archive) ──
+def as_epoch(v) -> float | None:
+    """Version timestamps are epoch seconds, but a manifest edited by hand or by the agent may
+    carry an ISO string ("2026-10-30T00:00:00Z") or a numeric string. Normalise here so one
+    odd entry cannot break /api/state for every study (2026-10-31: a string created_at made
+    fmt_ts raise and the whole studies list failed to load)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def study_manifest(study_root: Path) -> dict | None:
-    return load_json(study_root / "versions.json")
+    man = load_json(study_root / "versions.json")
+    if not isinstance(man, dict):
+        return None
+    vs = man.get("versions")
+    if not isinstance(vs, list):
+        man["versions"] = []
+        return man
+    man["versions"] = [_norm_version(v) for v in vs if isinstance(v, dict)]
+    return man
+
+
+def _norm_version(v: dict) -> dict:
+    """One manifest entry in the shape the readers assume. ``warm_start`` is replay provenance
+    ({source, resume_from}); an agent once wrote a free-text sentence there instead (2026-12-01),
+    which crashed version_kind() and with it /api/state for every study in the workspace. Such a
+    value carries no provenance, so it is kept only as a note."""
+    ws = v.get("warm_start")
+    if ws is not None and not isinstance(ws, dict):
+        ws = {"note": str(ws)}
+    snap = v.get("snapshot")
+    return dict(v, created_at=as_epoch(v.get("created_at")), warm_start=ws,
+                snapshot=snap if isinstance(snap, str) and snap else None)
 
 
 def version_kind(entry: dict) -> str:
@@ -627,7 +728,7 @@ def build_detail(d: Path, *, study_root: Path | None = None, viewing: str | None
     ``study_root`` (snapshots don't carry one)."""
     root = study_root or d
     paths = study_paths(d)
-    study = load_json(paths["study"]) or {"study_id": d.name}
+    study = as_dict(load_json(paths["study"])) or {"study_id": d.name}
     legacy = study.get("legacy_simulator", "")
     is_path_b = legacy == "from_scratch"
     path_label = "Path B · from scratch" if is_path_b else f"Path A/C · wraps {legacy or 'legacy'}"
@@ -638,8 +739,13 @@ def build_detail(d: Path, *, study_root: Path | None = None, viewing: str | None
     viewing = viewing or cur_version
     ventry = next((v for v in versions if v["id"] == viewing), None) or {}
 
-    env = env_summary(paths["environment"])
-    metrics = load_json(paths["metrics"]) or {}
+    env = safe_section(env_summary, paths["environment"])
+    metrics = load_json(paths["metrics"])
+    if isinstance(metrics, list):          # a bare row list instead of {"rows": [...]}
+        metrics = {"rows": metrics}
+    metrics = as_dict(metrics)
+    metrics_rows = metrics.get("rows")
+    metrics_rows = [r for r in metrics_rows if isinstance(r, dict)] if isinstance(metrics_rows, list) else []
     progress, progress_rows = read_progress(paths["progress"])
     figures = []
     if paths["figures"].is_dir():
@@ -682,19 +788,19 @@ def build_detail(d: Path, *, study_root: Path | None = None, viewing: str | None
         "version_note": ventry.get("note") or "",
         "stages": stages,
         "environment": env,
-        "population": pop_summary(paths["population"]),
-        "simulation": sim_summary(paths["simulation"]),
-        "grounding": grounding_summary(paths["grounding"]),
+        "population": safe_section(pop_summary, paths["population"]),
+        "simulation": safe_section(sim_summary, paths["simulation"]),
+        "grounding": safe_section(grounding_summary, paths["grounding"]),
         "intent": load_json(paths["intent"]),
-        "metrics_rows": metrics.get("rows", []),
+        "metrics_rows": metrics_rows,
         "final_metrics": metrics.get("final_metrics") or None,
         "metrics_downsampled": metrics.get("downsampled") or None,
         "progress": progress,
         "progress_rows": progress_rows,
         "interventions": interventions_of(env),
         "figures": figures,
-        "report_md": paths["report"].read_text() if paths["report"].exists() else None,
-        "events": build_events(root, study.get("study_id", d.name)),   # study-level log (all versions)
+        "report_md": paths["report"].read_text(errors="replace") if paths["report"].exists() else None,
+        "events": safe_section(build_events, root, study.get("study_id", d.name)) or [],   # study-level log (all versions)
     }
 
 
@@ -718,31 +824,48 @@ def is_hidden_template(d: Path, study: dict) -> bool:
     return not built
 
 
+def state_item(d: Path) -> dict | None:
+    """One row of the studies list (None = hidden template shell)."""
+    paths = study_paths(d)
+    m = max(mtime(p) for p in paths.values() if p.suffix or p.name == "study.yaml")
+    sy = as_dict(load_json(paths["study"]))
+    if is_hidden_template(d, sy):
+        return None                        # category-1 template shell — hidden from the list
+    fa = mtime(paths["study"]) if fork_source(sy) else None
+    versions, cur_version = versions_view(d)
+    cve = next((v for v in versions if v["id"] == cur_version), {})   # the live/current version entry
+    stages = compute_stages(paths, sy.get("legacy_simulator") == "from_scratch", d.name, fa,
+                            version_ts=cve.get("created_at"), version_parent=cve.get("parent"),
+                            resume_from_stage=cve.get("resume_from_stage"), archived=False)
+    done = sum(1 for s in stages if s["status"] == "done")
+    total = sum(1 for s in stages if s["status"] != "skipped")
+    active = next((s["name"] for s in stages if s.get("active")), None)
+    return {"study_id": d.name, "title": sy.get("title", d.name),
+            "title_i18n": sy.get("title_i18n") or {},
+            "reference": bool(sy.get("reference")),
+            "domain": sy.get("domain") or "",
+            "mtime": m, "progress": {"done": done, "total": total}, "active_stage": active,
+            "version": {"current": cur_version, "count": len(versions)}}
+
+
 def build_state() -> dict:
+    """The studies list. Each study is read on its own: a study whose files this reader cannot
+    make sense of is still listed (bare row, ``unreadable``) instead of failing the request —
+    which used to leave the whole workspace with an empty list (2026-12-01)."""
     items, newest, newest_t = [], None, -1.0
     for d in list_studies():
-        paths = study_paths(d)
-        m = max(mtime(p) for p in paths.values() if p.suffix or p.name == "study.yaml")
-        sy = load_json(paths["study"]) or {}
-        if is_hidden_template(d, sy):
-            continue                       # category-1 template shell — hidden from the list
-        fa = mtime(paths["study"]) if fork_source(sy) else None
-        versions, cur_version = versions_view(d)
-        cve = next((v for v in versions if v["id"] == cur_version), {})   # the live/current version entry
-        stages = compute_stages(paths, sy.get("legacy_simulator") == "from_scratch", d.name, fa,
-                                version_ts=cve.get("created_at"), version_parent=cve.get("parent"),
-                                resume_from_stage=cve.get("resume_from_stage"), archived=False)
-        done = sum(1 for s in stages if s["status"] == "done")
-        total = sum(1 for s in stages if s["status"] != "skipped")
-        active = next((s["name"] for s in stages if s.get("active")), None)
-        items.append({"study_id": d.name, "title": sy.get("title", d.name),
-                      "title_i18n": sy.get("title_i18n") or {},
-                      "reference": bool(sy.get("reference")),
-                      "domain": sy.get("domain") or "",
-                      "mtime": m, "progress": {"done": done, "total": total}, "active_stage": active,
-                      "version": {"current": cur_version, "count": len(versions)}})
-        if m > newest_t:
-            newest_t, newest = m, d.name
+        try:
+            it = state_item(d)
+        except Exception as e:             # noqa: BLE001
+            print(f"[dashboard] state for {d.name} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            it = {"study_id": d.name, "title": d.name, "title_i18n": {}, "reference": False, "domain": "",
+                  "mtime": mtime(d / "study.yaml"), "progress": {"done": 0, "total": 0}, "active_stage": None,
+                  "version": {"current": "v1", "count": 1}, "unreadable": True}
+        if it is None:
+            continue
+        items.append(it)
+        if it["mtime"] > newest_t:
+            newest_t, newest = it["mtime"], d.name
     items.sort(key=lambda x: -(x.get("mtime") or 0))   # sorted by activity time (most recent change) descending
     return {"studies": items, "current_id": newest, "generated_at": time.time(),
             "dash_src_mtime": APP_SRC_MTIME,   # handshake: which app.py this process runs
@@ -951,65 +1074,99 @@ def _duck(d: Path):
     return duckdb.connect(str(db), read_only=True)
 
 
+_TABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+PAGE_LIMIT_MAX = 500
+OFFSET_MAX = 2**63 - 1          # DuckDB's OFFSET is a BIGINT; anything larger is a parameter error and never reaches SQL
+
+
+def _query_failed(where: str, e: Exception) -> dict:
+    """A data query failed: the details go to the server log only (stderr → dashboard/.server.log);
+    the client gets a stable error code, never the database type, the exception text or SQL fragments."""
+    print(f"[dashboard] {where} failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
+    return {"error": "data query failed", "code": "data_query_failed"}
+
+
+def _main_tables(con) -> list[str]:
+    return [r[0] for r in con.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema='main' ORDER BY table_name").fetchall()]
+
+
 def data_tables(d: Path) -> dict:
     """DuckDB store overview: tables with columns + row counts (read-only)."""
     try:
         con = _duck(d)
     except Exception as e:
-        return {"tables": [], "error": str(e)[:120]}
+        return {"tables": [], **_query_failed("data_tables.open", e)}
     if con is None:
         return {"tables": [], "error": None}
     out = []
     try:
-        names = [r[0] for r in con.execute(
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema='main' ORDER BY table_name").fetchall()]
-        for t in names[:24]:
+        for t in _main_tables(con)[:24]:
             cols = [{"name": c[0], "type": c[1]} for c in con.execute(
                 f'DESCRIBE "{t}"').fetchall()]
             n = con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]
             out.append({"name": t, "rows": n, "columns": cols})
     except Exception as e:
-        return {"tables": out, "error": str(e)[:120]}
+        return {"tables": out, **_query_failed("data_tables", e)}
     finally:
         con.close()
     return {"tables": out, "error": None}
 
 
+def valid_pagination(limit, offset) -> bool:
+    """limit 1–500 and offset 0–INT64 max, both genuine integers (a bool does not count)."""
+    return (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= PAGE_LIMIT_MAX
+            and isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset <= OFFSET_MAX)
+
+
 def data_table_rows(d: Path, name: str, limit: int, offset: int) -> dict:
     """Paged rows from one DuckDB table (JSON-safe values)."""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name or ""):
-        return {"error": "bad table"}
-    limit = max(1, min(limit, 500))
-    offset = max(0, offset)
+    if not _TABLE_RE.fullmatch(name or ""):
+        return {"error": "bad table", "code": "bad_table"}
+    if not valid_pagination(limit, offset):
+        return {"error": "invalid pagination", "code": "invalid_pagination"}
     try:
         con = _duck(d)
-        if con is None:
-            return {"error": "no duckdb"}
+    except Exception as e:
+        return _query_failed("data_table_rows.open", e)
+    if con is None:
+        return {"error": "no duckdb", "code": "no_duckdb"}
+    try:
+        if name not in _main_tables(con):          # only tables that exist in the store; names are never probed by building SQL
+            return {"error": "bad table", "code": "bad_table"}
         cols = [c[0] for c in con.execute(f'DESCRIBE "{name}"').fetchall()]
         total = con.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
-        rows = con.execute(
-            f'SELECT * FROM "{name}" LIMIT {limit} OFFSET {offset}').fetchall()
-        con.close()
+        rows = con.execute(f'SELECT * FROM "{name}" LIMIT ? OFFSET ?', [limit, offset]).fetchall()
     except Exception as e:
-        return {"error": str(e)[:160]}
+        return _query_failed("data_table_rows", e)
+    finally:
+        con.close()
     return {"name": name, "columns": cols, "total": total, "offset": offset,
             "rows": [[_jsonable(v) for v in r] for r in rows]}
 
 
 def data_table_csv(d: Path, name: str, *, max_rows: int = 100_000) -> bytes | None:
     """One table as CSV bytes for download (row-capped)."""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name or ""):
+    if not _TABLE_RE.fullmatch(name or ""):
         return None
     try:
         con = _duck(d)
-        if con is None:
+    except Exception as e:
+        _query_failed("data_table_csv.open", e)
+        return None
+    if con is None:
+        return None
+    try:
+        if name not in _main_tables(con):
             return None
         cols = [c[0] for c in con.execute(f'DESCRIBE "{name}"').fetchall()]
-        rows = con.execute(f'SELECT * FROM "{name}" LIMIT {max_rows}').fetchall()
-        con.close()
-    except Exception:
+        rows = con.execute(f'SELECT * FROM "{name}" LIMIT ?', [int(max_rows)]).fetchall()
+    except Exception as e:
+        _query_failed("data_table_csv", e)
         return None
+    finally:
+        con.close()
     import csv
     import io
     buf = io.StringIO()
@@ -1166,9 +1323,27 @@ def idle_reaper(srv, timeout: float) -> None:
 
 
 # ── HTTP handler ────────────────────────────────────────────────────────────
+# Hosted-service seam: when SV_DASH_AUTH_TOKEN is set (the hosted platform sets it per container), every request
+# from a non-loopback peer must carry a matching X-SV-Host-Auth header. Unset = plain local behaviour (no auth).
+# Loopback stays open so in-container hooks (sv_emit) keep working.
+_DASH_AUTH_TOKEN = os.environ.get("SV_DASH_AUTH_TOKEN", "")
+_DASH_LOOPBACK = ("127.0.0.1", "::1")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # quiet
         pass
+
+    def _authorized(self) -> bool:
+        if not _DASH_AUTH_TOKEN or self.client_address[0] in _DASH_LOOPBACK:
+            return True
+        got = self.headers.get("X-SV-Host-Auth", "")
+        if hmac.compare_digest(got.encode(), _DASH_AUTH_TOKEN.encode()):
+            return True
+        print(f"[dashboard] auth denied peer={self.client_address[0]} {self.command} {self.path[:200]}",
+              file=sys.stderr, flush=True)
+        self._json({"error": "unauthorized"}, 401)
+        return False
 
     def _send(self, code: int, body: bytes, ctype: str):
         self.send_response(code)
@@ -1183,7 +1358,15 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj).encode(), "application/json")
+        self._send(code, dumps(obj).encode(), "application/json")
+
+    def _detail(self, d: Path, **kw):
+        try:
+            body = build_detail(d, **kw)
+        except Exception as e:             # noqa: BLE001
+            print(f"[dashboard] detail for {d.name} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return self._json({"error": "detail_failed", "study_id": d.name}, 500)
+        return self._json(body)
 
     def _redirect(self, location: str, code: int = 301):
         self.send_response(code)
@@ -1193,6 +1376,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_OPTIONS(self):
+        if not self._authorized():
+            return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -1240,8 +1425,11 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int((q.get("limit") or ["50"])[0])
                 offset = int((q.get("offset") or ["0"])[0])
             except ValueError:
-                limit, offset = 50, 0
-            self._json(data_table_rows(d, name, limit, offset)); return True
+                limit, offset = -1, -1                    # not an integer: a parameter error, no silent fallback to the default page
+            if not valid_pagination(limit, offset):
+                self._json({"error": "invalid pagination", "code": "invalid_pagination"}, 400); return True
+            res = data_table_rows(d, name, limit, offset)
+            self._json(res, 400 if res.get("code") in ("bad_table", "invalid_pagination") else 200); return True
         if tail == "paper":
             self._json(paper_view(d)); return True
         if tail == "literature":
@@ -1249,6 +1437,8 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        if not self._authorized():
+            return
         touch_activity()
         url = urlparse(self.path)
         path = unquote(url.path)
@@ -1289,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self._study_extra(vd, tail):
                     return
                 if tail == "":
-                    return self._json(build_detail(vd, study_root=root, viewing=vid, archived=arch))
+                    return self._detail(vd, study_root=root, viewing=vid, archived=arch)
                 return self._json({"error": "not found"}, 404)
             if rest.endswith("/agents"):
                 return self._json(agents_summary(STUDIES_ROOT / rest[:-len("/agents")]))
@@ -1309,7 +1499,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             d = STUDIES_ROOT / rest
             if is_study_dir(d):
-                return self._json(build_detail(d))
+                return self._detail(d)
             return self._json({"error": "unknown study"}, 404)
         if not path.startswith("/api/"):
             fp = ui_static(path)
@@ -1319,6 +1509,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._authorized():
+            return
         touch_activity()
         path = unquote(urlparse(self.path).path)
         # ── local form only: open a study file with the system's default app / reveal it in a
@@ -1381,7 +1573,7 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 try:
                     msg = q.get(timeout=15)
-                    self.wfile.write(f"data: {json.dumps(msg)}\n\n".encode())
+                    self.wfile.write(f"data: {dumps(msg)}\n\n".encode())
                 except queue.Empty:
                     self.wfile.write(b": ping\n\n")  # heartbeat
                 self.wfile.flush()

@@ -210,6 +210,47 @@ def test_build_state_progress_counts(tmp_path, monkeypatch):
     assert state["current_id"] in {"t_a", "t_b"}   # the most recent mtime; both are created in the same second, so no strict assertion
 
 
+def test_build_state_tolerates_string_version_timestamps(tmp_path, monkeypatch):
+    """A created_at written as an ISO string in versions.json made fmt_ts raise, so /api/state failed and the
+    studies list came back empty."""
+    root = tmp_path / "studies"
+    d = make_min_study(root, "t_iso", path_b=True)
+    make_min_study(root, "t_ok", path_b=True)
+    (d / "versions.json").write_text(json.dumps({"current": "v2", "versions": [
+        {"id": "v1", "parent": None, "created_at": "2026-10-30T00:00:00Z"},
+        {"id": "v2", "parent": "v1", "created_at": "1793375000.5"},
+        {"id": "v3", "parent": "v2", "created_at": "not a date"}]}))
+    monkeypatch.setattr(app, "STUDIES_ROOT", root)
+    items = {it["study_id"]: it for it in app.build_state()["studies"]}
+    assert set(items) == {"t_iso", "t_ok"} and items["t_iso"]["version"] == {"current": "v2", "count": 3}
+    vs, cur = app.versions_view(d)
+    assert cur == "v2" and vs[0]["created_at"] == 1793318400.0 and vs[0]["ts"]
+    assert vs[1]["created_at"] == 1793375000.5 and vs[2]["created_at"] is None and vs[2]["ts"] == ""
+    assert app.build_detail(d)["current_version"] == "v2"
+
+
+def test_build_detail_tolerates_free_text_grounding_sources(tmp_path):
+    """A grounding fact whose source is a free-text citation made grounding_summary raise, so the study detail
+    failed and the overview page kept loading."""
+    d = make_min_study(tmp_path, "t_g", path_b=True)
+    (d / "grounding").mkdir()
+    (d / "grounding" / "grounding.json").write_text(json.dumps({
+        "facts": [{"id": "f1", "claim": "c1", "basis": "sourced", "source": "Smith 2020, Scientific Reports 10"},
+                  {"id": "f2", "claim": "c2", "basis": "sourced", "source": "https://example.org/x"},
+                  {"id": "f3", "claim": "c3", "basis": "proxy", "source": {"title": "T", "url": "u"}},
+                  "a bare string fact"],
+        "implementation_refs": ["just a title"], "assumptions": [{"id": "a1", "claim": "x"}, "y"]}))
+    g = app.build_detail(d)["grounding"]
+    srcs = [f["source"] for f in g["facts"]]
+    assert srcs[0]["title"].startswith("Smith") and srcs[1]["url"] == "https://example.org/x" and srcs[2]["title"] == "T"
+    assert g["facts"][3]["claim"] == "a bare string fact" and g["implementation_refs"][0]["title"] == "just a title"
+    assert g["counts"] == {"sourced": 2, "proxy": 1, "assumed": 2}
+    (d / "environment").mkdir(exist_ok=True)
+    (d / "environment" / "environment.json").write_text(json.dumps({"layers": "not-a-list"}))
+    det = app.build_detail(d)                          # a broken card drops only itself; the detail still returns
+    assert det["study_id"] == "t_g"
+
+
 # ── intent checklist (sv-init Step −1) ────────────────────────────────────────
 def _cl(phase="clarifying", n=2):
     return {"phase": phase, "query": "q",
